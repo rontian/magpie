@@ -8,9 +8,12 @@ package sessions
 // Pi session (its version-3 entries, messages, tool calls and results,
 // thinking; the model from its assistant messages, as omp names models
 // provider/id) and writes a new omp session from it, the Pi file untouched.
-// The other way doesn't work: Pi opens a file only when its first line is
-// the session header, and omp's first line is its title. Other agents keep
-// their sessions in forms of their own, which would have to be converted.
+// The other way Pi can't: it opens a file only when its first line is the
+// session header, and omp's first line is its title, so an omp session is
+// converted for Pi. Claude Code's, Codex's, OpenCode's, Grok Build's, Pi's
+// and omp's sessions are converted for each other (carry_convert.go), and
+// Raft's, Cindy's and Qoder's for them. Plain claude and claude-magpie
+// read each other's as they are (carry_claude.go).
 
 import (
 	"os"
@@ -21,10 +24,13 @@ import (
 )
 
 // Carry is another agent a session can be carried on in, and the shell
-// line that does it in the session's folder.
+// line that does it in the session's folder. A Convert one has no line
+// yet: the session is converted into a new one of that agent's when the
+// user asks (CarryOver, carry_convert.go), and the line opens that.
 type Carry struct {
 	Agent   string `json:"agent"`
-	Command string `json:"command"`
+	Command string `json:"command,omitempty"`
+	Convert bool   `json:"convert,omitempty"`
 }
 
 // ompThere says whether oh-my-pi is installed: its command, or its folder.
@@ -39,17 +45,30 @@ var ompThere = func() bool {
 
 // carries are the other agents a session can be carried on in.
 func carries(s Session) []Carry {
-	if s.ReadOnly || s.WSL != "" || s.Path == "" || s.Cwd == "" {
+	if s.WSL != "" || s.Path == "" || s.Gateway {
 		return nil
 	}
-	switch s.Agent {
-	case "pi":
-		if !ompThere() {
+	// Crew can only be copied, never resumed in place. The desktop
+	// asks for a project at conversion time if Crew saved none.
+	if s.Agent == "kirocrew" {
+		if !s.crewHasPrompt {
 			return nil
 		}
-		return []Carry{{Agent: "omp", Command: inFolder(s.Cwd, "omp --fork "+argQuote(s.Path))}}
+	} else if s.ReadOnly || s.Cwd == "" {
+		return nil
 	}
-	return nil
+	// plain claude's and claude-magpie's the same file (carry_claude.go)
+	out := claudeCarry(s)
+	// Raft's and Cindy's agents keep Pi's own files
+	if (s.Agent == "pi" || s.Agent == "raft" || s.Agent == "cindy") && ompThere() {
+		out = append(out, Carry{Agent: "omp", Command: inFolder(s.Cwd, "omp --fork "+argQuote(s.Path))})
+	}
+	for _, to := range convertsTo[s.Agent] {
+		if agentThere(to) {
+			out = append(out, Carry{Agent: to, Convert: true})
+		}
+	}
+	return out
 }
 
 // inFolder is a shell line running run in the folder cwd.

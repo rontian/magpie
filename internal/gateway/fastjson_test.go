@@ -1,12 +1,15 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -60,6 +63,25 @@ type fjEmbed struct {
 	Extra string `json:"extra"`
 }
 
+type fjNums struct {
+	I   int      `json:"i"`
+	I8  int8     `json:"i8"`
+	I64 int64    `json:"i64"`
+	U   uint     `json:"u"`
+	U8  uint8    `json:"u8"`
+	F32 float32  `json:"f32"`
+	F   float64  `json:"f"`
+	P   *int     `json:"p"`
+	PF  *float64 `json:"pf"`
+	Arr []int    `json:"arr"`
+	Map map[string]float64
+	In  *struct {
+		N  int     `json:"n"`
+		Up uint16  `json:"up"`
+		F  float64 `json:"f"`
+	} `json:"in"`
+}
+
 type fjNumStr struct {
 	N int `json:"n,string"`
 }
@@ -93,6 +115,14 @@ var fjSeeds = []string{
 	`"a long string with no escapes at all, past eight bytes"`, `"sevené then \"quoted\" \\ and \t past eight"`,
 	"\"a control byte \x1f deep in a long string\"", "\"\x7f\x80 high bytes \xc3\xa9 \xe2\x82\xac in a long string\"",
 	`{"strs":["a",null,"b"]}`, `{"strs":"notarray"}`, `{"metadata":null}`, `{"metadata":[]}`,
+	`{"i":1,"i8":-128,"i64":9223372036854775807,"u":0,"u8":255,"f32":1.5,"f":-0,"p":7,"pf":1e-300,"arr":[1,-2,3],"Map":{"a":1.25,"b":-1e10},"in":{"n":-0,"up":65535,"f":0.1}}`,
+	`{"i8":128}`, `{"i8":-129}`, `{"u8":256}`, `{"u":-1}`, `{"u":-0}`, `{"i":1.5}`, `{"i":1e3}`, `{"i":1E0}`, `{"i":-0.0}`,
+	`{"i64":9223372036854775808}`, `{"i64":-9223372036854775808}`, `{"i64":-9223372036854775809}`, `{"u":18446744073709551615}`, `{"u":18446744073709551616}`,
+	`{"f32":3.5e38}`, `{"f32":3.4028235e38}`, `{"f32":1e-46}`, `{"f":1e309}`, `{"f":-1e309}`, `{"f":2.2250738585072011e-308}`, `{"f":4.9e-324}`, `{"f":1e-400}`,
+	`{"f":0.30000000000000004441}`, `{"f":123456789012345678901234567890}`, `{"f32":16777217}`,
+	`{"i":null,"f":null,"p":null,"pf":null,"arr":null,"in":null}`, `{"i":"1"}`, `{"f":true}`, `{"u8":[]}`, `{"f":{}}`, `{"arr":[1,"2"]}`, `{"arr":[1.5]}`,
+	`{"i":1,"i":2}`, `{"I":3}`, `{"F32":2}`, `{"in":{"N":1,"n":2}}`,
+	`{"modèl":"a non-ASCII key","Ｍodel":"fullwidth","MODEL":"b","Model":"c"}`, "{\"mo\x7fdel\":\"d\",\"mo\x1fdel\":1}",
 }
 
 func fjCompare(t *testing.T, data []byte) {
@@ -117,6 +147,11 @@ func fjCompare(t *testing.T, data []byte) {
 		func() any { return new(rArgs) },
 		func() any { return new(fjEmbed) },
 		func() any { return new(fjNumStr) },
+		func() any { return new(fjNums) },
+		func() any { return &fjNums{I: 9, F: 2.5, P: new(int), Arr: []int{4, 5, 6}} },
+		func() any { return new(float64) },
+		func() any { return new(uint8) },
+		func() any { return new([]float32) },
 		func() any { return new(fjClash) },
 		func() any { return new(*fjBody) },
 		func() any {
@@ -131,6 +166,10 @@ func fjCompare(t *testing.T, data []byte) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%T %q:\n decodeJSON   %#v\n json.Unmarshal %#v", got, data, got, want)
+		}
+		view := mk()
+		if verr := decodeJSONView(data, view); (verr == nil) != (werr == nil) || !reflect.DeepEqual(view, want) {
+			t.Fatalf("%T %q:\n decodeJSONView %#v %v\n json.Unmarshal %#v %v", view, data, view, verr, want, werr)
 		}
 	}
 }
@@ -154,6 +193,65 @@ func TestDecodeJSONIsUnmarshal(t *testing.T) {
 	}
 }
 
+// A struct marks the fields it has seen in a word's bits, or in a slice
+// when it has more than 64: a key twice is refused the same in either.
+func TestDecodeJSONKeyTwice(t *testing.T) {
+	var fields []reflect.StructField
+	for i := range 70 {
+		fields = append(fields, reflect.StructField{Name: fmt.Sprintf("F%d", i), Type: reflect.TypeFor[string](), Tag: reflect.StructTag(fmt.Sprintf(`json:"f%d"`, i))})
+	}
+	wide := reflect.StructOf(fields)
+	for _, s := range []string{`{"f0":"a","f69":"b","f65":"c"}`, `{"f66":"a","f66":"b"}`, `{"f3":"a","F3":"b"}`, `{"f69":1}`} {
+		got, want := reflect.New(wide).Interface(), reflect.New(wide).Interface()
+		gerr, werr := decodeJSON([]byte(s), got), json.Unmarshal([]byte(s), want)
+		if (gerr == nil) != (werr == nil) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: decodeJSON %v %v, json.Unmarshal %v %v", s, got, gerr, want, werr)
+		}
+	}
+	// the fast path's own refusal, which encoding/json then decodes
+	for _, s := range []string{`{"f66":"a","f66":"b"}`, `{"f3":"a","F3":"b"}`} {
+		if err := fillJSON([]byte(s), reflect.New(wide).Elem(), copyAll); err != errSlowJSON {
+			t.Fatalf("%s: fillJSON %v, want errSlowJSON", s, err)
+		}
+	}
+	for _, s := range []string{`{"model":"a","model":"b"}`, `{"Model":"a","MODEL":"b"}`} {
+		if err := fillJSON([]byte(s), reflect.ValueOf(new(fjBody)).Elem(), copyAll); err != errSlowJSON {
+			t.Fatalf("%s: fillJSON %v, want errSlowJSON", s, err)
+		}
+	}
+}
+
+// decodeJSONView's raw values are the bytes it read, capped, however
+// small a share of them: a rewritten body, which nobody holds, is read
+// without a copy of its input.
+func TestDecodeJSONViewShares(t *testing.T) {
+	body := []byte(`{"model":"m","input":[{"type":"message","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call_output","call_id":"c","output":"ok"}],"tools":[]}`)
+	var q map[string]json.RawMessage
+	if err := decodeJSONView(body, &q); err != nil {
+		t.Fatal(err)
+	}
+	var item struct {
+		Content json.RawMessage `json:"content"`
+	}
+	in := elementsOf(q["input"])
+	if err := decodeJSONView(in[0], &item); err != nil {
+		t.Fatal(err)
+	}
+	for name, raw := range map[string]json.RawMessage{"input": q["input"], "tools": q["tools"], "content": item.Content} {
+		i := bytes.Index(body, raw)
+		if i < 0 || unsafe.SliceData(raw) != unsafe.SliceData(body[i:]) || cap(raw) != len(raw) {
+			t.Fatalf("%s %s: not body's own bytes, capped", name, raw)
+		}
+	}
+	var copied map[string]json.RawMessage
+	if err := decodeJSON(body, &copied); err != nil {
+		t.Fatal(err)
+	}
+	if unsafe.SliceData(copied["tools"]) == unsafe.SliceData(body[bytes.Index(body, []byte(`[]`)):]) {
+		t.Fatal("decodeJSON shared a body nobody holds")
+	}
+}
+
 func TestDecodeJSONDepth(t *testing.T) {
 	for _, n := range []int{9999, 10000, 10001} {
 		fjCompare(t, []byte(strings.Repeat("[", n)+strings.Repeat("]", n)))
@@ -166,4 +264,31 @@ func FuzzDecodeJSON(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) { fjCompare(t, data) })
+}
+
+// TestDecodeJSONSliceAllocatesItsArray: a slice decoded takes one
+// allocation, its array. reflect.MakeSlice boxed its header in a second,
+// and every Chat chunk's choices was such a slice, twice a chunk.
+func TestDecodeJSONSliceAllocatesItsArray(t *testing.T) {
+	type el struct {
+		X int `json:"x"`
+	}
+	type two struct {
+		A []int `json:"a"`
+		B []el  `json:"b"`
+	}
+	b := []byte(`{"a":[1,2,3],"b":[{"x":1},{"x":2}]}`)
+	v := new(two)
+	n := testing.AllocsPerRun(50, func() {
+		*v = two{}
+		if err := decodeJSON(b, v); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !reflect.DeepEqual(*v, two{A: []int{1, 2, 3}, B: []el{{1}, {2}}}) {
+		t.Fatalf("decoded %+v", *v)
+	}
+	if n > 2 {
+		t.Fatalf("two slices took %.0f allocations, want their two arrays", n)
+	}
 }

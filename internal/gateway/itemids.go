@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"strings"
+
 	"github.com/tidwall/gjson"
 )
 
@@ -15,37 +17,30 @@ import (
 // instead of translating it). An upstream whose ids already agree goes
 // through as it came.
 type idTidy struct {
-	buf []byte
+	buf stageBuf
 	ids map[int64]idOf // output_index → the item's id and type, as added
 }
 
 type idOf struct{ id, typ string }
 
 func (t *idTidy) write(b []byte) []byte {
-	t.buf = append(t.buf, b...)
-	var out []byte
-	for {
-		n := eventEnd(t.buf)
-		if n < 0 {
-			return out
-		}
-		out = append(out, t.event(t.buf[:n])...)
-		t.buf = t.buf[n:]
-	}
+	t.buf.add(b)
+	return tidyEvents(&t.buf, t.event)
 }
 
 func (t *idTidy) flush() []byte {
-	b := t.buf
-	t.buf = nil
+	b := t.buf.take()
 	return b
 }
 
 func (t *idTidy) event(ev []byte) []byte {
 	data := eventData(ev)
 	if len(data) == 0 || !gjson.ValidBytes(data) {
-		return append([]byte(nil), ev...)
+		return ev
 	}
-	e := gjson.ParseBytes(data)
+	// read in place: what is kept past the event is cloned (an id named
+	// in each event was a copy of every event, the whole reply again)
+	e := gjson.Parse(bytesStr(data))
 	at := e.Get("output_index")
 	switch typ := e.Get("type").String(); {
 	case typ == "response.output_item.added":
@@ -53,25 +48,25 @@ func (t *idTidy) event(ev []byte) []byte {
 			if t.ids == nil {
 				t.ids = map[int64]idOf{}
 			}
-			t.ids[at.Int()] = idOf{id, e.Get("item.type").String()}
+			t.ids[at.Int()] = idOf{strings.Clone(id), strings.Clone(e.Get("item.type").String())}
 		}
-		return append([]byte(nil), ev...)
+		return ev
 	case typ == "response.completed" || typ == "response.incomplete" || typ == "response.failed":
 		return t.ended(ev, data, e)
 	case !at.Exists():
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	was, ok := t.ids[at.Int()]
 	if !ok {
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	itemID, itemIn := e.Get("item_id"), e.Get("item.id")
 	if (!itemID.Exists() || itemID.String() == was.id) && (!itemIn.Exists() || itemIn.String() == was.id) {
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	var m map[string]any
 	if decodeNumbers(data, &m) != nil {
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	if itemID.Exists() {
 		m["item_id"] = was.id
@@ -81,7 +76,7 @@ func (t *idTidy) event(ev []byte) []byte {
 	}
 	nb, err := marshalPlain(m)
 	if err != nil {
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	return withData(ev, nb)
 }
@@ -97,11 +92,11 @@ func (t *idTidy) ended(ev, data []byte, e gjson.Result) []byte {
 		}
 	}
 	if !differs {
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	var m map[string]any
 	if decodeNumbers(data, &m) != nil {
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	res, _ := m["response"].(map[string]any)
 	out, _ := res["output"].([]any)
@@ -117,7 +112,7 @@ func (t *idTidy) ended(ev, data []byte, e gjson.Result) []byte {
 	}
 	nb, err := marshalPlain(m)
 	if err != nil {
-		return append([]byte(nil), ev...)
+		return ev
 	}
 	return withData(ev, nb)
 }

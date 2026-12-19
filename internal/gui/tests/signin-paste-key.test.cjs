@@ -87,17 +87,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await browser.close();
       });
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [], asked = [];
       page.on("pageerror", (e) => errors.push(e.message));
       // web: a page opens in the browser, not through magpie
-      await page.addInitScript(() => { window.opened = []; window.open = (u) => { window.opened.push(u); return null; }; });
+      await page.addInitScript(() => { window.opened = []; window.open = (u) => { window.opened.push(u); return {}; }; });
       await page.route("**/*", server(lang, asked));
       await page.goto("http://magpie.test/?view=providers");
       await page.locator("#addProvider").click();
       const sheet = page.locator("#addSheet");
 
       // the built-in: the key field, hidden, beside a link to the keys page
-      await sheet.locator('.tile[data-pick="Command Code"]').click();
+      await sheet.locator('.tile[data-pick="Command Code"] .n').click();
       let box = sheet.locator(".signing");
       await box.locator("button", { hasText: w.anyway }).click();
       await box.getByText(w.say).waitFor();

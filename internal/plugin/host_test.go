@@ -210,7 +210,7 @@ func (f *fakeHost) registered(id int64) bool {
 func (c *call) queuedChunks() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.queue)
+	return len(c.queue) - c.qhead
 }
 
 // owed is how many decoded bytes the child sent and the reader has not yet
@@ -550,8 +550,8 @@ func TestHostStreamBoundsTheHeadEnvelope(t *testing.T) {
 }
 
 // TestHostStreamHeadChunksFinal: a whole reply — head, chunks, final — is read
-// back byte for byte, in order, and every delivered byte is credited back so
-// the child may send more.
+// back byte for byte, in order, and what was delivered is credited back, all
+// but less than a quarter window the reader owes, so the child may send more.
 func TestHostStreamHeadChunksFinal(t *testing.T) {
 	f := newFakeHost(t)
 	id, c := f.begin(t, true)
@@ -571,12 +571,16 @@ func TestHostStreamHeadChunksFinal(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("stream = %q, want %q", got, want)
 	}
-	// every delivered byte is credited back, plus a frame's overhead as each
-	// frame is done, so the child is never left short of what it sent
-	wantCredit := len(want) + 49*frameOverhead
-	waitFor(t, "the credits were given back", func() bool { return f.credited() == wantCredit })
-	if got := c.owedBytes(); got != frameOverhead {
-		t.Fatalf("%d bytes still owed after a full read", got)
+	// the reader owes the child what it read and each done frame's overhead,
+	// and pays it a quarter window at a time: never more than was delivered,
+	// and after a full read under a quarter window is left owed, so the child
+	// is never left short of its window
+	delivered := len(want) + 49*frameOverhead
+	if got := f.credited(); got > delivered {
+		t.Fatalf("credited %d, more than the %d delivered", got, delivered)
+	}
+	if got := c.owedBytes(); got >= streamWindow/4+frameOverhead {
+		t.Fatalf("%d bytes still owed after a full read, want under %d", got, streamWindow/4+frameOverhead)
 	}
 	f.answer(id, "")
 	if n, err := b.Read(make([]byte, 1)); n != 0 || err != io.EOF {
@@ -622,8 +626,9 @@ func TestHostStreamCreditBoundsTheQueue(t *testing.T) {
 	waitFor(t, "the given-up call was released", func() bool { return !f.registered(id) })
 }
 
-// TestHostStreamCreditIsPerDeliveredByte: reading part of a chunk credits only
-// what it took, so a reader that stops leaves the child paused with the rest.
+// TestHostStreamCreditIsPerDeliveredByte: reading part of a chunk credits no
+// more than it took, so a reader that stops leaves the child paused with the
+// rest; and once a quarter window is read, it is credited.
 func TestHostStreamCreditIsPerDeliveredByte(t *testing.T) {
 	f := newFakeHost(t)
 	id, c := f.begin(t, true)
@@ -635,16 +640,26 @@ func TestHostStreamCreditIsPerDeliveredByte(t *testing.T) {
 	if n, err := b.Read(make([]byte, 4)); n != 4 || err != nil {
 		t.Fatalf("read = %d, %v, want 4 bytes", n, err)
 	}
-	waitFor(t, "the 4 bytes were credited", func() bool { return f.credited() == 4 })
 	// the other six bytes and the frame's overhead are still owed: the child
 	// is paused until the rest is read
-	if got, want := c.owedBytes(), 10+frameOverhead-4; got != want {
-		t.Fatalf("owed = %d, want %d", got, want)
+	if got := f.credited(); got > 4 {
+		t.Fatalf("credited %d after a 4-byte read", got)
+	}
+	if got, least := c.owedBytes(), 10+frameOverhead-4; got < least {
+		t.Fatalf("owed = %d, want at least %d", got, least)
 	}
 	if n, err := b.Read(make([]byte, 6)); n != 6 || err != nil {
 		t.Fatalf("reading the rest: %d, %v", n, err)
 	}
-	waitFor(t, "the rest was credited", func() bool { return f.credited() >= 10 })
+	// a quarter window read is credited, in frames as the child sends them
+	big := strings.Repeat("q", maxFrame)
+	for range streamWindow / 4 / maxFrame {
+		f.chunk(id, big)
+		if _, err := io.ReadFull(b, make([]byte, len(big))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "the quarter window was credited", func() bool { return f.credited() >= streamWindow/4 })
 	f.answer(id, "")
 	if _, err := io.ReadAll(b); err != nil {
 		t.Fatal(err)
@@ -672,6 +687,62 @@ func TestHostAdmissionLimitFailsTheNewCall(t *testing.T) {
 	f.host.calls[1].release()
 	if _, _, err := f.host.begin(true); err != nil {
 		t.Fatalf("a call after one freed its slot: %v", err)
+	}
+}
+
+// TestHostFetchWaitsForAStreamWindow (#3890): a fetch past the budget waits
+// for a window to come free and then runs, rather than failing at once into
+// a local 502 the gateway tries again; it gives up when its request ends or
+// after streamWait.
+func TestHostFetchWaitsForAStreamWindow(t *testing.T) {
+	oldWindow, oldBudget := streamWindow, streamBudget
+	oldReserve, oldWait := rpcReserve, streamWait
+	streamWindow, streamBudget, rpcReserve = 1<<20, 1<<20, 0 // one streaming call
+	t.Cleanup(func() { streamWindow, streamBudget, rpcReserve, streamWait = oldWindow, oldBudget, oldReserve, oldWait })
+
+	f := newFakeHost(t)
+	first, _, err := f.host.begin(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type got struct {
+		id  int64
+		err error
+	}
+	waited := make(chan got, 1)
+	go func() {
+		id, _, err := f.host.beginStream(context.Background())
+		waited <- got{id, err}
+	}()
+	select {
+	case g := <-waited:
+		t.Fatalf("a fetch past the budget = %d, %v, want it waiting", g.id, g.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	f.host.mu.Lock()
+	c := f.host.calls[first]
+	f.host.mu.Unlock()
+	c.release()
+	if g := <-waited; g.err != nil {
+		t.Fatalf("the waiting fetch, once a window came free: %v", g.err)
+	}
+
+	// the budget is held again: a request that ends gives the wait up
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		_, _, err := f.host.beginStream(ctx)
+		waited <- got{0, err}
+	}()
+	cancel()
+	if g := <-waited; !errors.Is(g.err, context.Canceled) {
+		t.Fatalf("a fetch whose request ended = %v, want canceled", g.err)
+	}
+	streamWait = 10 * time.Millisecond
+	if _, _, err := f.host.beginStream(context.Background()); !errors.Is(err, errTooManyCalls) {
+		t.Fatalf("a fetch past streamWait = %v, want errTooManyCalls", err)
+	}
+	if free := cap(f.host.streams) - len(f.host.streams); free != 0 {
+		t.Fatalf("%d windows free after the waits gave up, want 0 (one held)", free)
 	}
 }
 
@@ -1001,6 +1072,133 @@ func TestHostShutdownEndsAStalledRead(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the host quitting didn't end a read waiting on it")
 	}
+}
+
+// TestHostBodyIdleEndsASilentStream: a plugin that sent part of a stream and
+// then went silent — a proxy left half-alive on a dead network keeps its
+// socket open while no byte ever comes again (#4934) — ends its reader's wait
+// bodyIdleWait after the last byte, with why, and gives the call up. Before,
+// the read waited for a chunk that was never coming, and the request hung
+// until the client cancelled it.
+func TestHostBodyIdleEndsASilentStream(t *testing.T) {
+	f := newFakeHost(t)
+	oldWait := bodyIdleWait
+	bodyIdleWait = 150 * time.Millisecond
+	t.Cleanup(func() { bodyIdleWait = oldWait })
+	id, c := f.begin(t, true)
+	b := readBody(f, id, c, context.Background())
+	reply(t, f, id, c, func() {
+		f.chunk(id, "one") // the first token arrived, then the network died:
+		// no more chunks and no answer ever come, the call staying
+		// live as a half-alive proxy's socket does
+	})
+	waitFor(t, "the chunk was queued", func() bool { return c.queuedChunks() == 1 })
+	buf := make([]byte, 8)
+	if n, err := b.Read(buf); err != nil || string(buf[:n]) != "one" {
+		t.Fatalf("first read = %q, %v, want one", buf[:n], err)
+	}
+	errs := make(chan error, 1)
+	go func() {
+		_, err := b.Read(make([]byte, 8))
+		errs <- err
+	}()
+	select {
+	case err := <-errs:
+		if err == nil || !strings.Contains(err.Error(), "sent nothing") {
+			t.Fatalf("a silent stream's read = %v, want the idle give-up", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stream silent past bodyIdleWait held its reader for ever")
+	}
+	waitFor(t, "the silent call was given up on", func() bool { return !f.registered(id) })
+}
+
+// TestHostHeadWaitEndsAFetchNeverAnswered: a plugin that answers only once
+// its vendor sends the reply's first words (the Devin plugin) leaves the
+// head unsent while a vendor that took the request says nothing, and the
+// gateway kept the agent waiting on keepalives for as long as it would wait
+// (wu_chong4136 on X: 10 to 20 minutes). The head is waited on for
+// bodyIdleWait, as the body's silence is; then the fetch fails with why and
+// the plugin's fetch is aborted, as Fetch settles a failed head read. Before,
+// the head read held until the client cancelled it.
+func TestHostHeadWaitEndsAFetchNeverAnswered(t *testing.T) {
+	f := newFakeHost(t)
+	oldWait := bodyIdleWait
+	bodyIdleWait = 150 * time.Millisecond
+	t.Cleanup(func() { bodyIdleWait = oldWait })
+	id, c := f.begin(t, true)
+	errs := make(chan error, 1)
+	go func() {
+		_, _, err := c.headRead(context.Background())
+		if err != nil {
+			c.settle(err) // as Fetch does
+		}
+		errs <- err
+	}()
+	select {
+	case err := <-errs:
+		if err == nil || !strings.Contains(err.Error(), "sent no reply") {
+			t.Fatalf("a head never sent = %v, want the give-up", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a fetch whose head never came held its reader for ever")
+	}
+	waitFor(t, "the plugin's fetch was aborted", func() bool {
+		for _, m := range f.methods() {
+			if m == "abort" {
+				return true
+			}
+		}
+		return false
+	})
+	waitFor(t, "the call left the host", func() bool { return !f.registered(id) })
+}
+
+// TestHostHeadWaitSparesAHeadInTime: a head that comes inside the wait is
+// read as before, and the body after it is the body's own wait.
+func TestHostHeadWaitSparesAHeadInTime(t *testing.T) {
+	f := newFakeHost(t)
+	oldWait := bodyIdleWait
+	bodyIdleWait = 5 * time.Second
+	t.Cleanup(func() { bodyIdleWait = oldWait })
+	id, c := f.begin(t, true)
+	f.head(id)
+	if _, _, err := c.headRead(context.Background()); err != nil {
+		t.Fatalf("a head in time = %v", err)
+	}
+}
+
+// TestHostBodyIdleSparesAFedStream: the idle wait is between bytes, not the
+// reply's whole length — a stream a chunk comes to every few waits goes on
+// however long it talks, and ends at its answer as before.
+func TestHostBodyIdleSparesAFedStream(t *testing.T) {
+	f := newFakeHost(t)
+	oldWait := bodyIdleWait
+	bodyIdleWait = 500 * time.Millisecond // a chunk every 20ms, a window
+	t.Cleanup(func() { bodyIdleWait = oldWait })
+	id, c := f.begin(t, true)
+	b := readBody(f, id, c, context.Background())
+	stop := make(chan struct{})
+	reply(t, f, id, c, func() {
+		for i := 0; ; i++ {
+			f.chunk(id, chunkAt(i))
+			select {
+			case <-stop:
+				f.answer(id, "")
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	})
+	go func() {
+		<-time.After(2 * time.Second)
+		close(stop)
+	}()
+	got, err := io.ReadAll(b)
+	if err != nil || len(got) == 0 {
+		t.Fatalf("a stream fed inside the idle wait = %d bytes, %v, want it whole", len(got), err)
+	}
+	waitFor(t, "the fed call left the host", func() bool { return !f.registered(id) })
 }
 
 // TestHostHeadKeepsTheAnswerWhenItCameWithTheHead: a head read can find the

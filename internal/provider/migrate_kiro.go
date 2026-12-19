@@ -21,7 +21,7 @@ import (
 func init() {
 	movers["kiro"] = &mover{
 		pkg:    "@magpie-community/opencode-kiro-auth",
-		min:    "0.1.12", // a request for JSON output (output_config.format) answers in JSON, its schema in the system prompt as the built-in; 0.1.11: a thinking model offers xhigh as its own level (50k), so Claude Code's xhigh isn't routed as max (plugins#120); 0.1.10: the caller's prompt-cache marks reach Kiro as cachePoints (plugins#110)
+		min:    "0.1.57", // 0.1.57: catch synchronous execFile throws in refresh() before the refresh-token fallback (plugins#2604); 0.1.56: load on a Bun without node:sqlite (plugins#2374); the reasons for earlier mins are in this line's git history
 		agents: []string{"kiro"},
 		out: func() ([]Moving, error) {
 			var out []Moving

@@ -5,8 +5,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
+	"unsafe"
 
+	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/gwmw"
 	"github.com/yetone/magpie/internal/maskrec"
 )
@@ -18,21 +21,55 @@ type Masked struct {
 	N        int            `json:"n"`
 	Distinct int            `json:"distinct"`
 	Warned   int            `json:"warned,omitempty"` // places a value went as written, the user told
+	Unread   int            `json:"unread,omitempty"` // images sent as written, their text not read
 	Kinds    map[string]int `json:"kinds,omitempty"`  // different values by kind
 	By       map[string]int `json:"by,omitempty"`     // different values by finder
-	Key      int64          `json:"key,omitempty"`
+	// Key is a string in JSON: nanoseconds are past what a JS number
+	// holds exactly, and a rounded key finds no record
+	Key int64 `json:"key,omitempty,string"`
 }
+
+// OnMasked is told of each request's record as masking makes it, for the
+// notification that a value was masked (Must2333 on X); set by the app,
+// nil (magpie serve, the CLI) for none. It is on the request's way, so it
+// only takes the record: which of its values are new is asked later
+// (maskrec.Fresh). The record holds no value and no text around one.
+var OnMasked func(maskrec.Record)
 
 // maskHits are what a masker swapped: each value from a gwmw.Teller, and
 // how many places in all.
 type maskHits struct {
 	n    int
 	hits []gwmw.Hit
+	took time.Duration // how long masking took
+	// unread is how many of its texts the local model hadn't read when
+	// its wait ran out, masked by the rules alone (masking.WithUnread)
+	unread int
+	// key is where noteMasked puts the record's key, for the answer's
+	// writer to tell it what it put back once it is done (redactedHits)
+	key *int64
 }
 
 func (h *maskHits) add(o maskHits) {
 	h.n += o.n
 	h.hits = append(h.hits, o.hits...)
+	h.took += o.took
+	h.unread += o.unread
+}
+
+// sentOf is a masked body as noteMasked takes it: body itself, read in
+// place, never copied. With nothing masked no record is made, and one
+// over maskrec.SentMax keeps none of it, so a 45 MiB Codex turn was
+// copied whole on every request for nothing (#4004). A record that
+// keeps it reads it only while noteMasked runs: snipsOf clones each
+// snip, and maskrec.Hold keeps the body compressed, nothing of the
+// string. So nothing of body outlives the call, which
+// TestMaskedSentOutlivesNoBody holds.
+func sentOf(h maskHits, body []byte) string {
+	if h.n == 0 && len(h.hits) == 0 || len(body) > maskrec.SentMax {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(body), len(body))
 }
 
 // noteMasked records what masking swapped in a request that went to a
@@ -40,20 +77,49 @@ func (h *maskHits) add(o maskHits) {
 // route it is in the trace (0 for none), and the provider and model it
 // went to. It returns its summary, nil when nothing was masked.
 func noteMasked(r *http.Request, what string, h maskHits, sent string, route int64, prov, model string) *Masked {
+	m, done := noteMaskedUntil(r, what, h, sent, route, prov, model)
+	done("", "")
+	return m
+}
+
+// noteMaskedUntil is noteMasked for a request with more than one provider
+// to try: prov and model are the first planned, and done, called once the
+// request is over, names the provider and model that had it last, which
+// the record keeps (maskrec.Hold).
+func noteMaskedUntil(r *http.Request, what string, h maskHits, sent string, route int64, prov, model string) (*Masked, func(prov, model string)) {
 	if h.n == 0 && len(h.hits) == 0 {
-		return nil
+		return nil, func(string, string) {}
 	}
 	rec := maskrec.Record{What: what, Route: route, Provider: prov, Model: model, N: h.n}
 	if r != nil {
-		rec.Agent, rec.Session = agentOf(r), sessionOf(r.Header)
+		rec.Agent, rec.Session = callerOf(r).agent, sessionOf(r.Header)
 	}
 	rec.Values = valuesOf(h.hits)
-	rec.Snips = snipsOf(sent, h.hits)
-	rec = maskrec.Add(rec)
+	rec.Took = h.took.Microseconds()
+	// Show request content off (request_text.go): the record keeps
+	// neither the text around a value nor the request as sent, which the
+	// Masking page would show of what requests said
+	if !HidesRequestText() {
+		rec.Snips = snipsOf(sent, h.hits)
+		rec.Sent = sent
+	}
+	rec, done := maskrec.Hold(rec)
+	if h.key != nil {
+		*h.key = rec.Key
+	}
+	if f := OnMasked; f != nil {
+		told := rec
+		told.Snips, told.Back = nil, nil // the text around a value stays here
+		f(told)
+	}
 	m := &Masked{N: rec.N, Key: rec.Key}
 	for _, v := range rec.Values {
 		if v.Action == "warn" {
 			m.Warned += v.N
+			continue
+		}
+		if v.Action == gwmw.Unread {
+			m.Unread += v.N
 			continue
 		}
 		m.Distinct++
@@ -63,7 +129,49 @@ func noteMasked(r *http.Request, what string, h maskHits, sent string, route int
 		m.Kinds[v.Kind]++
 		m.By[v.By]++
 	}
-	return m
+	return m, done
+}
+
+// noteChecked counts r's turn (a chat turn, or a native API call) for
+// the Masking page while masking is on for it (maskrec.Checked): looked
+// over, and whether it changed something (h, which noteMasked records),
+// or sent as written (whole) to a model, key or group the user set to go
+// unmasked. A turn with nothing to mask has no record, and without the
+// count an agent's page read the same as one never masked (eiyuuzaki2333
+// on X). A key set off counts only while Settings masks: with masking
+// off everywhere, nothing is counted (#8213).
+func noteChecked(r *http.Request, whole bool, h maskHits) {
+	keyOff := access.Caller(r.Context()).Redact == access.RedactOff && redactionWanted()
+	if !redactionWantedFor(r.Context()) && !keyOff {
+		return
+	}
+	whole = whole || keyOff
+	maskrec.Checked(callerOf(r).agent, !whole, h.n > 0 || len(h.hits) > 0)
+	if !whole {
+		noteRulesAlone(r, h)
+	}
+}
+
+// noteRulesAlone counts r's request for its agent (nil: Other) as masked
+// by the rules alone where the local model hadn't read some of its texts
+// when its wait ran out (h.unread). noteChecked calls it for a chat turn
+// and a native call; every other request masking reads (a search's
+// query, Jev's view of a turn, an image's or a video's prompt, an
+// embeddings, speech or transcription input, a Codex compaction) calls it
+// beside its noteMasked, once a request. Only chat turns were counted,
+// so a one-text request such as these ran out its 2s with the log alone
+// saying so (AlanWu-lab, plugins#1749, on 0.1.5223).
+// TestEveryMaskedRequestCountsRulesAlone holds every caller of noteMasked
+// to it.
+func noteRulesAlone(r *http.Request, h maskHits) {
+	if h.unread == 0 {
+		return
+	}
+	agent := ""
+	if r != nil {
+		agent = callerOf(r).agent
+	}
+	maskrec.RulesAlone(agent)
 }
 
 // noteBlocked records a request held back for a value the user set to
@@ -75,7 +183,7 @@ func noteBlocked(h maskHits) {
 func valuesOf(hits []gwmw.Hit) []maskrec.Value {
 	var out []maskrec.Value
 	for _, x := range hits {
-		out = append(out, maskrec.Value{Placeholder: x.Placeholder, Kind: x.Kind, By: x.By, Head: x.Head, Len: x.Len, Action: x.Action})
+		out = append(out, maskrec.Value{Placeholder: x.Placeholder, Kind: x.Kind, By: x.By, Head: x.Head, Len: x.Len, Action: x.Action, Image: x.Image})
 	}
 	return out
 }
@@ -96,7 +204,7 @@ func snipsOf(sent string, hits []gwmw.Hit) map[string]string {
 	inJSON := t != "" && (t[0] == '{' || t[0] == '[')
 	out := map[string]string{}
 	for _, x := range hits {
-		if _, ok := out[x.Placeholder]; ok || len(out) >= 200 {
+		if _, ok := out[x.Placeholder]; ok || len(out) >= 200 || x.Placeholder == "" { // "": an unread image
 			continue
 		}
 		i := strings.Index(sent, x.Placeholder)
@@ -134,7 +242,10 @@ func snipsOf(sent string, hits []gwmw.Hit) map[string]string {
 		if b < end {
 			s += "…"
 		}
-		out[x.Placeholder] = s
+		// a value that is a whole string of the body is a snip cut from
+		// it: copied, or the record kept the whole request (up to
+		// SentMax) for as long as memory keeps its snips (#2278)
+		out[x.Placeholder] = strings.Clone(s)
 	}
 	return out
 }

@@ -201,7 +201,8 @@ func TestTUIChecksPluginsIn(t *testing.T) {
 	})
 	m := press(t, usagePage, "c")
 	wantFlash(t, m, true, "FakeCo a@x")
-	wantFlash(t, m, true, "FakeCo b@x asks for a captcha: check in in its own app")
+	// the plugin's message says where, in place of "in its own app" (plugins#2220)
+	wantFlash(t, m, true, "FakeCo b@x asks for a captcha · slide the puzzle")
 	if *calls != 1 {
 		t.Fatalf("checked in %d times", *calls)
 	}
@@ -218,5 +219,43 @@ func TestTraeOwnAppSaysTraeRefused(t *testing.T) {
 	wb := checkinWords(provider.WorkBuddyCheckin{User: "hu", Outcome: provider.CheckinOwnApp})
 	if !strings.Contains(wb, "WorkBuddy only gives check-in credits to its own app") {
 		t.Errorf("WorkBuddy's own-app: %q", wb)
+	}
+}
+
+// #3326: an "already in" magpie asks again (Again: before noon Beijing,
+// with no claim magpie saw) may be the vendor's day before, so it is not
+// shown as today's check-in.
+func TestCheckinAgainNotShownAsToday(t *testing.T) {
+	now := time.Date(2026, 10, 23, 0, 0, 28, 0, time.FixedZone("CST", 8*3600))
+	r := provider.WorkBuddyCheckin{User: "177", By: "plugin:autoclaw-cn", Vendor: "AutoClaw CN", Day: "2026-10-23", Outcome: provider.CheckinDone, Credit: 200, Again: true}
+	if w := checkinWords(r); strings.Contains(w, "checked in today") || !strings.Contains(w, "asks again later") {
+		t.Errorf("words: %q", w)
+	}
+	if c := checkinCell(provider.SubscriptionQuota{Checkins: true, Checkin: &r}, now); strings.Contains(c, "✓") || !strings.Contains(c, "asked again later") {
+		t.Errorf("cell: %q", c)
+	}
+	r.Again = false
+	if w := checkinWords(r); !strings.Contains(w, "checked in today +200") {
+		t.Errorf("settled done: %q", w)
+	}
+	if c := checkinCell(provider.SubscriptionQuota{Checkins: true, Checkin: &r}, now); !strings.Contains(c, "✓") {
+		t.Errorf("settled cell: %q", c)
+	}
+}
+
+// #9907: the TUI's c is a Check in all, so what the user left out of it
+// stays out (provider.ForCheckinAll).
+func TestCheckinKeyIsCheckInAll(t *testing.T) {
+	stubCheckin(t, []provider.WorkBuddyCheckin{{User: "ann", Outcome: provider.CheckinClaimed}})
+	stubMiniMax(t, nil)
+	old := checkinHere
+	var all bool
+	checkinHere = func(ctx context.Context) []provider.WorkBuddyCheckin {
+		all = provider.InCheckinAll(ctx)
+		return old(ctx)
+	}
+	checkinCmd()
+	if !all {
+		t.Fatal("c's run isn't Check in all's")
 	}
 }

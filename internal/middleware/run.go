@@ -8,9 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Calcium-Ion/moejs"
+	"github.com/MoeForge/moejs"
 
 	"github.com/yetone/magpie/internal/gwmw"
+	"github.com/yetone/magpie/internal/plugin"
 )
 
 func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
@@ -35,15 +36,33 @@ func (Chain) Begin(info gwmw.Info) gwmw.Run {
 }
 
 // On counts the middleware plugins.json has on, whether or not it loads.
-func On() int { return len(middlewares()) }
+// A plugin of the user's own whose files can't be read now counts: what
+// it has is unknown, never nothing.
+func On() int {
+	n := 0
+	for _, e := range plugin.Load().Plugins {
+		if e.Off {
+			continue
+		}
+		t := plugin.Target(e.Spec)
+		if file, _ := plugin.Middleware(t); file != "" || plugin.Held(t) != "" {
+			n++
+		}
+	}
+	return n
+}
 
 // Run is the middleware of one request. Each middleware's hooks run in
 // one runtime for the whole request, so they share ctx.state.
 type Run struct {
-	set      *set
-	info     []byte // Info as JSON
-	insts    []*inst
-	ctxs     []moejs.Value
+	set   *set
+	info  []byte // Info as JSON
+	insts []*inst
+	ctxs  []moejs.Value
+	// out are the middleware that ran out of time in this request: each
+	// sits out the rest of it, its later hooks given nothing and what
+	// they would have had going on as it was
+	out      []bool
 	rejected *Reject
 	status   int
 }
@@ -56,7 +75,7 @@ func Begin(info Info) *Run {
 		return nil
 	}
 	b, _ := json.Marshal(info)
-	return &Run{set: s, info: b, insts: make([]*inst, len(s.list)), ctxs: make([]moejs.Value, len(s.list))}
+	return &Run{set: s, info: b, insts: make([]*inst, len(s.list)), ctxs: make([]moejs.Value, len(s.list)), out: make([]bool, len(s.list))}
 }
 
 // End gives the runtimes back.
@@ -72,6 +91,20 @@ func (r *Run) End() {
 	}
 }
 
+// letGo lets the runtimes drop the request's body as its hooks were
+// given it, and what they made of it: a runtime is the request's until its
+// reply has streamed, minutes on a long one, and kept a long context's
+// body alive all that time, ~10 MB a 7 MB body (#3383). ctx, and what
+// ctx.state holds, stay. Not after each onEvent: an event is small, and
+// its hooks run a thousand times a reply.
+func (r *Run) letGo() {
+	for _, in := range r.insts {
+		if in != nil {
+			in.rt.ReleaseCallData()
+		}
+	}
+}
+
 // acquire is middleware i's runtime for this request and its ctx: the
 // request's Info, the plugin's options, a state of its own and reject.
 func (r *Run) acquire(i int) (*inst, moejs.Value, error) {
@@ -81,6 +114,12 @@ func (r *Run) acquire(i int) (*inst, moejs.Value, error) {
 	m := r.set.list[i]
 	in, err := m.get()
 	if err != nil {
+		if errors.Is(err, errTimeout) {
+			// a runtime whose load ran out: the middleware sits out the
+			// rest of the request, or each later hook and event would
+			// load one again and wait out loadLimit for it
+			r.out[i] = true
+		}
 		return nil, moejs.Undefined(), err
 	}
 	in.run = r
@@ -124,14 +163,16 @@ func (r *Run) reject(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moe
 
 // Request runs each onRequest on body, in turn: what one returns is the
 // body the next is given, and undefined leaves it as it was. A hook that
-// throws or takes too long leaves it as it was too. A non-nil Reject is a
-// request a hook turned away.
+// throws or takes too long leaves it as it was too, and one that took too
+// long sits out the rest of the request. A non-nil Reject is a request a
+// hook turned away.
 func (r *Run) Request(body []byte) ([]byte, *Reject) {
 	if r == nil {
 		return body, nil
 	}
+	defer r.letGo()
 	for i, m := range r.set.list {
-		if !m.hasReq {
+		if !m.hasReq || r.out[i] {
 			continue
 		}
 		out, err := r.apply(i, m.onReq, requestLimit, body, nil)
@@ -159,9 +200,10 @@ func (r *Run) Tried(body []byte, to gwmw.To) []byte {
 	if r == nil {
 		return body
 	}
+	defer r.letGo()
 	b, _ := json.Marshal(to)
 	for i, m := range r.set.list {
-		if !m.hasProv {
+		if !m.hasProv || r.out[i] {
 			continue
 		}
 		in, ctx, err := r.acquire(i)
@@ -213,12 +255,16 @@ func (r *Run) apply(i int, h moejs.Hook, limit time.Duration, data []byte, statu
 			return nil, err
 		}
 	}
+	unsafeInts := scanUnsafeInts(data)
 	v, err := in.rt.ParseJSON(data)
 	if err != nil {
 		return nil, err
 	}
 	res, err := in.call(h, limit, v, ctx)
 	switch {
+	case errors.Is(err, errTimeout):
+		r.out[i] = true
+		return nil, err
 	case err != nil:
 		return nil, err
 	case res.IsUndefined():
@@ -228,7 +274,11 @@ func (r *Run) apply(i int, h moejs.Hook, limit time.Duration, data []byte, statu
 	case !res.IsObject():
 		return nil, errors.New("returned neither an object, null nor undefined")
 	}
-	return in.rt.AppendJSON(nil, res)
+	out, err := in.rt.AppendJSON(nil, res)
+	if err != nil || len(unsafeInts) == 0 {
+		return out, err
+	}
+	return restoreUnsafeInts(out, unsafeInts), nil
 }
 
 // Wrap wraps w so each onEvent sees the reply's stream event by event,
@@ -357,10 +407,10 @@ func (rw *writer) finish() {
 	case whole:
 		body := rw.buf.Bytes()
 		for i, m := range rw.run.set.list {
-			if !m.hasResp {
+			if !m.hasResp || rw.run.out[i] {
 				continue
 			}
-			out, err := rw.run.apply(i, m.onResp, requestLimit, body, &rw.status)
+			out, err := rw.run.apply(i, m.onResp, responseLimit, body, &rw.status)
 			switch {
 			case errors.Is(err, errDropped):
 				m.fail("onResponse", errors.New("returned null; a whole reply can't be dropped"))
@@ -389,7 +439,7 @@ func (rw *writer) event(ev []byte) error {
 	}
 	changed := false
 	for i, m := range rw.run.set.list {
-		if !m.hasEv || m.events != nil && !m.events[name] {
+		if !m.hasEv || m.events != nil && !m.events[name] || rw.run.out[i] {
 			continue
 		}
 		out, err := rw.run.apply(i, m.onEv, eventLimit, data, nil)

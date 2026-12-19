@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -149,5 +150,121 @@ func TestHoldMissing(t *testing.T) {
 	}
 	if n := looks() - before; n != 3 {
 		t.Fatalf("unheld, %d looks for 3 reads", n)
+	}
+}
+
+// Written is closed by the next Forget, and a wait begun after it waits for
+// the one after.
+func TestWritten(t *testing.T) {
+	w := Written()
+	select {
+	case <-w:
+		t.Fatal("closed before any write")
+	default:
+	}
+	Forget()
+	select {
+	case <-w:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not closed by Forget")
+	}
+	select {
+	case <-Written():
+		t.Fatal("the next wait is closed already")
+	default:
+	}
+}
+
+// A test that saves inside a synctest bubble writes through Forget too,
+// and neither the channel it closes nor the next one may be the bubble's:
+// the next write from outside the bubble, another bubble's or none's,
+// closing it is a fatal error that took internal/provider's tests down
+// (#3632). Another process's write (wake) is held to the same, each in
+// bubbles of its own, so neither cleans up after the other. Loops
+// waiting outside are still told of a write made in a bubble, two of them
+// on the one wait they share.
+func TestWrittenAcrossBubbles(t *testing.T) {
+	for _, write := range []struct {
+		name string
+		do   func()
+	}{{"Forget", Forget}, {"wake", wake}} {
+		w, also := Written(), Written() // two loops waiting
+		for range 2 {
+			synctest.Test(t, func(t *testing.T) { write.do() })
+		}
+		for _, c := range []<-chan struct{}{w, also} {
+			select {
+			case <-c:
+			default:
+				t.Fatalf("%s in a bubble left a wait taken outside it open", write.name)
+			}
+		}
+		w = Written()
+		write.do()
+		select {
+		case <-w:
+		default:
+			t.Fatalf("not closed by the %s after the bubbles'", write.name)
+		}
+	}
+}
+
+// #10238: when T is an interface type (e.g. any in jsonTelemetryFile) and
+// parse returns (nil, nil) for a 0-byte file, subsequent cache hits must
+// return a zero interface rather than panicking on e.v.(T).
+func TestReadNilInterface(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	parseAny := func(b []byte) (any, error) {
+		calls++
+		return nil, nil
+	}
+	// Fresh file (e.raw != nil): ReadNow and Read both hit the raw-match path.
+	for range 3 {
+		v, err := ReadNow("nil-any-fresh", p, parseAny)
+		if err != nil || v != nil {
+			t.Fatalf("ReadNow fresh: v=%v err=%v", v, err)
+		}
+		v, err = Read("nil-any-fresh", p, parseAny)
+		if err != nil || v != nil {
+			t.Fatalf("Read fresh: v=%v err=%v", v, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("fresh parsed %d times, want 1", calls)
+	}
+
+	// Settled file (e.raw == nil) and held cache hit path.
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	calls = 0
+	release := Hold()
+	defer release()
+	for range 3 {
+		v, err := ReadNow("nil-any-settled", p, parseAny)
+		if err != nil || v != nil {
+			t.Fatalf("ReadNow settled: v=%v err=%v", v, err)
+		}
+		v, err = Read("nil-any-settled", p, parseAny)
+		if err != nil || v != nil {
+			t.Fatalf("Read settled/held: v=%v err=%v", v, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("settled parsed %d times, want 1", calls)
+	}
+
+	// Non-empty interface type returning (nil, nil).
+	parseStr := func(b []byte) (fmt.Stringer, error) { return nil, nil }
+	for range 2 {
+		v, err := ReadNow("nil-stringer", p, parseStr)
+		if err != nil || v != nil {
+			t.Fatalf("ReadNow stringer: v=%v err=%v", v, err)
+		}
 	}
 }
